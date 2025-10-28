@@ -1,0 +1,382 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Serverless Rider Photo Processing Workflow with S3 EventBridge Trigger and Metadata Persistence (Hardened)
+
+Resources:
+  # ----------------------
+  # S3 Buckets
+  # ----------------------
+  RiderPhotoS3Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub rider-photos-${AWS::AccountId}-${AWS::Region}
+      # Enable EventBridge delivery from S3
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+
+  ThumbnailS3Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub rider-thumbnails-${AWS::AccountId}-${AWS::Region}
+
+  # ----------------------
+  # DynamoDB Table (primary key: Username)
+  # ----------------------
+  RiderPhotoDDBTableV2:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: RiderPhotoDDBTableV2
+      AttributeDefinitions:
+        - AttributeName: Username
+          AttributeType: S
+      KeySchema:
+        - AttributeName: Username
+          KeyType: HASH
+      BillingMode: PAY_PER_REQUEST
+
+  # ----------------------
+  # SNS Notification Topic
+  # ----------------------
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: RiderPhotoFailures
+
+  # ----------------------
+  # IAM Roles
+  # ----------------------
+  StateMachineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: RiderPhotoStateMachineRole
+      # Trust both Step Functions and EventBridge so EventBridge can assume the role to start executions
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - states.amazonaws.com
+                - events.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StepFunctionExecutionPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Allow Step Functions (when it needs to call Lambdas, SNS, Rekognition via this role)
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                  - sns:Publish
+                  - rekognition:*
+                Resource: "*"
+              # Allow Step Functions / EventBridge to start executions (EventBridge uses this role to call StartExecution)
+              - Effect: Allow
+                Action:
+                  - states:StartExecution
+                Resource: !Sub arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:RiderPhotoProcessingWorkflow
+              # Allow Step Functions to persist metadata to DynamoDB
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                  - dynamodb:UpdateItem
+                Resource:
+                  - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/RiderPhotoDDBTableV2
+
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: RiderPhotoLambdaExecutionRole
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LambdaExecutionPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - s3:GetObject
+                  - s3:PutObject
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                  - dynamodb:UpdateItem
+                  - sns:Publish
+                  - rekognition:*
+                Resource: "*"
+
+  # ----------------------
+  # Lambda Functions (placeholders - robust inputs)
+  # ----------------------
+  FaceDetectionFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: FaceDetectionFunction
+      Handler: index.handler
+      Runtime: python3.9
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          def handler(event, context):
+              # accept both input shapes: top-level userId or Inputs.userId
+              userId = event.get("userId") or (event.get("Inputs") or {}).get("userId")
+              s3Bucket = event.get("s3Bucket") or (event.get("Inputs") or {}).get("s3Bucket")
+              s3Key = event.get("s3Key") or (event.get("Inputs") or {}).get("s3Key")
+              print("FaceDetection received:", {"userId": userId, "s3Bucket": s3Bucket, "s3Key": s3Key})
+              # placeholder logic - perform face detection here
+              # Return only status (don't mutate original state in Step Functions because we'll use ResultPath:null)
+              return {"status": "ok", "userId": userId, "s3Bucket": s3Bucket, "s3Key": s3Key}
+
+  FaceSearchFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: FaceSearchFunction
+      Handler: index.handler
+      Runtime: python3.9
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          def handler(event, context):
+              # accept both input shapes and be tolerant
+              userId = event.get("userId") or (event.get("Inputs") or {}).get("userId")
+              s3Bucket = event.get("s3Bucket") or (event.get("Inputs") or {}).get("s3Bucket")
+              s3Key = event.get("s3Key") or (event.get("Inputs") or {}).get("s3Key")
+              print("FaceSearch event:", {"userId": userId, "s3Bucket": s3Bucket, "s3Key": s3Key, "raw": event})
+              # Placeholder deduplication logic
+              if event.get("duplicate", False):
+                  # throw a domain-specific error to be caught by state machine
+                  raise Exception("FaceAlreadyExistsError")
+              # Pass through original inputs so downstream can reference them safely
+              return {
+                  "status": "unique",
+                  "userId": userId,
+                  "s3Bucket": s3Bucket,
+                  "s3Key": s3Key
+              }
+
+  IndexFaceFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: IndexFaceFunction
+      Handler: index.handler
+      Runtime: python3.9
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          def handler(event, context):
+              print("IndexFace event:", event)
+              # Placeholder: index face into Rekognition collection and return FaceId
+              return {"FaceId": "fake-face-id-1234"}
+
+  ThumbnailFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: ThumbnailFunction
+      Handler: index.handler
+      Runtime: python3.9
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          def handler(event, context):
+              # robustly find inputs
+              s3bucket = event.get("s3Bucket") or (event.get("Inputs") or {}).get("s3Bucket") or "default-bucket"
+              s3key = event.get("s3Key") or (event.get("Inputs") or {}).get("s3Key") or "default-key"
+              thumbnail_key = "thumbnail-" + s3key
+              print("Thumbnail event:", {"s3bucket": s3bucket, "s3key": s3key})
+              return {"thumbnail": {"s3bucket": s3bucket, "s3key": thumbnail_key}}
+
+  # ----------------------
+  # Step Functions State Machine (definition as JSON inside Fn::Sub)
+  # ----------------------
+  WorkflowStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: RiderPhotoProcessingWorkflow
+      RoleArn: !GetAtt StateMachineRole.Arn
+      DefinitionString:
+        Fn::Sub: |
+          {
+            "Comment": "Rider Photo Processing State Machine (hardened)",
+            "StartAt": "CheckEventType",
+            "States": {
+              "CheckEventType": {
+                "Type": "Choice",
+                "Choices": [
+                  {
+                    "Variable": "$.Inputs.userId",
+                    "IsPresent": true,
+                    "Next": "FaceDetection"
+                  },
+                  {
+                    "Variable": "$.userId",
+                    "IsPresent": true,
+                    "Next": "FaceDetection"
+                  }
+                ],
+                "Default": "TransformS3event"
+              },
+
+              "TransformS3event": {
+                "Type": "Pass",
+                "Parameters": {
+                  "userId.$": "$.account",
+                  "s3Bucket.$": "$.detail.bucket.name",
+                  "s3Key.$": "$.detail.object.key"
+                },
+                "Next": "FaceDetection"
+              },
+
+              "FaceDetection": {
+                "Type": "Task",
+                "Resource": "${FaceDetectionFunction.Arn}",
+                "Next": "CheckFaceDuplicate",
+                "ResultPath": null,
+                "Catch": [
+                  {
+                    "ErrorEquals": ["States.ALL"],
+                    "Next": "NotifyFailure"
+                  }
+                ]
+              },
+
+              "CheckFaceDuplicate": {
+                "Type": "Task",
+                "Resource": "${FaceSearchFunction.Arn}",
+                "Next": "ParallelProcessing",
+                "ResultPath": "$.CheckFaceDuplicateResult",
+                "Catch": [
+                  {
+                    "ErrorEquals": ["FaceAlreadyExistsError"],
+                    "ResultPath": "$.errorInfo",
+                    "Next": "NotifyFailure"
+                  },
+                  {
+                    "ErrorEquals": ["States.ALL"],
+                    "Next": "NotifyFailure"
+                  }
+                ]
+              },
+
+              "ParallelProcessing": {
+                "Type": "Parallel",
+                "ResultPath": "$.parallelResult",
+                "Branches": [
+                  {
+                    "StartAt": "AddFaceToIndex",
+                    "States": {
+                      "AddFaceToIndex": {
+                        "Type": "Task",
+                        "Resource": "${IndexFaceFunction.Arn}",
+                        "End": true
+                      }
+                    }
+                  },
+                  {
+                    "StartAt": "Thumbnail",
+                    "States": {
+                      "Thumbnail": {
+                        "Type": "Task",
+                        "Resource": "${ThumbnailFunction.Arn}",
+                        "End": true
+                      }
+                    }
+                  }
+                ],
+                "Next": "PersistMetadata",
+                "Catch": [
+                  { "ErrorEquals": ["States.ALL"], "Next": "NotifyFailure" }
+                ]
+              },
+
+              "PersistMetadata": {
+                "Type": "Task",
+                "Resource": "arn:aws:states:::dynamodb:putItem",
+                "Parameters": {
+                  "TableName": "${RiderPhotoDDBTableV2}",
+                  "Item": {
+                    "Username": { "S.$": "$.CheckFaceDuplicateResult.userId" },
+                    "s3bucket": { "S.$": "$.CheckFaceDuplicateResult.s3Bucket" },
+                    "s3key": { "S.$": "$.CheckFaceDuplicateResult.s3Key" },
+                    "faceId": { "S.$": "$.parallelResult[0].FaceId" },
+                    "thumbnail": {
+                      "M": {
+                        "s3bucket": { "S.$": "$.parallelResult[1].thumbnail.s3bucket" },
+                        "s3key": { "S.$": "$.parallelResult[1].thumbnail.s3key" }
+                      }
+                    }
+                  }
+                },
+                "ResultPath": null,
+                "End": true,
+                "Catch": [
+                  {
+                    "ErrorEquals": ["States.ALL"],
+                    "Next": "NotifyFailure"
+                  }
+                ]
+              },
+
+              "NotifyFailure": {
+                "Type": "Task",
+                "Resource": "arn:aws:states:::sns:publish",
+                "Parameters": {
+                  "Message": "Rider photo failed validation or processing.",
+                  "TopicArn": "${NotificationTopic}"
+                },
+                "End": true
+              }
+            }
+          }
+
+  # ----------------------
+  # EventBridge Rule wiring S3 -> Step Functions
+  # ----------------------
+  RiderPhotoEventRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: RiderPhotoUploadRule
+      EventPattern:
+        source:
+          - "aws.s3"
+        detail-type:
+          - "Object Created"
+        detail:
+          bucket:
+            name:
+              - !Sub rider-photos-${AWS::AccountId}-${AWS::Region}
+      State: ENABLED
+      Targets:
+        - Arn: !Ref WorkflowStateMachine
+          Id: "StepFunctionTarget"
+          RoleArn: !GetAtt StateMachineRole.Arn
+
+Outputs:
+  RiderPhotoS3Bucket:
+    Description: S3 bucket for rider photos
+    Value: !Ref RiderPhotoS3Bucket
+
+  ThumbnailS3Bucket:
+    Description: S3 bucket for thumbnails
+    Value: !Ref ThumbnailS3Bucket
+
+  RiderPhotoDDBTableV2:
+    Description: DynamoDB table for metadata
+    Value: !Ref RiderPhotoDDBTableV2
+
+  WorkflowStateMachineArn:
+    Description: Step Functions state machine ARN
+    Value: !Ref WorkflowStateMachine
+
+  RiderPhotoEventRule:
+    Description: EventBridge rule ARN
+    Value: !Ref RiderPhotoEventRule
